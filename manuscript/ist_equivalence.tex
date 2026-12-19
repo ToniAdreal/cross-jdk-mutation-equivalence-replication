@@ -1,0 +1,461 @@
+%% IST 线成稿：跨 JDK 变异分数等价性（负结果短文）
+%% 目标刊：Information and Software Technology (Elsevier)，Research Paper
+%% 数据来源：../data/mutants.csv、../data/summary.json、../data/summary_phase1.json（冻结）
+%% 图件：../figures/make_figures.py 脚本渲染（版式对照 ../figure_refs_high/ 参考图，不取数）
+\documentclass[review]{elsarticle}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, citecolor=blue!50!black, urlcolor=blue!50!black}
+\emergencystretch=4em
+\sloppy
+
+\journal{Information and Software Technology}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{Mutation scores survive the JDK 21 to 25 migration: an equivalence study of 5,781 PIT mutants in 17 Java classes}
+
+\author[inst1]{Jiaxi Zhao}
+\ead{toniadreal11@gmail.com}
+\affiliation[inst1]{Independent Researcher, Ningbo, China}
+\cortext[cor1]{Corresponding author. ORCID: 0000-0001-6513-7604.}
+
+\begin{abstract}
+\textbf{Context.} Teams track mutation scores across JDK upgrades, yet it is unknown whether a score change after an upgrade reflects test quality or platform drift. \textbf{Objectives.} This study determines whether the mutation score and the per-mutant verdicts of an unchanged test suite are comparable between JDK~21 and JDK~25. \textbf{Methods.} We ran PIT~1.31.0 (DEFAULTS mutators) on 17 classes from Apache Commons Lang and Commons Collections under both JDKs, with bytecode target~1.8 and one JUnit~5 test class per class, and paired 5,781 mutants by normalized identity. Preregistered three-way decision gates combined a two-one-sided-tests (TOST) equivalence test at $\pm1$ percentage point (pp), flip-rate Wilson bounds, per-mutator Fisher tests with Bonferroni correction, and a rerun spot-check for timeout attribution. \textbf{Results.} Zero KILLED$\leftrightarrow$SURVIVED flips occurred in 4,481 paired mutants (Wilson 95\% upper bound 0.086\%). The mean per-class score difference was $-0.0007$~pp with TOST 90\% CI $[-0.0019, +0.0005]$~pp, so equivalence holds even at a $\pm0.002$~pp bound. Five timeout-boundary migrations in one class were reproduced as within-JDK run jitter on rerun. Raw identity matching missed 29 mutants per side, all in synthetic lambda methods; after normalization matching was 100\%. \textbf{Conclusion.} At target~1.8 bytecode with PIT DEFAULTS, mutation scores are directly comparable across the JDK~21$\to$25 migration within a measured bound of about 0.002~pp (flip-rate upper bound 0.086\%). A seven-item checklist operationalizes score comparison across JDK migrations.
+\end{abstract}
+
+\begin{keyword}
+mutation testing \sep JDK migration \sep equivalence testing \sep PIT \sep empirical software engineering \sep Java
+\end{keyword}
+
+\begin{highlights}
+\item 0 K/S flips in 4,481 paired mutants across JDK 21 and JDK 25
+\item Score difference -0.0007 pp; equivalence holds even at +/-0.002 pp
+\item Five timeout-boundary migrations traced to PIT run jitter by rerun
+\item Lambda identity normalization restores 100\% mutant matching
+\item Seven-item checklist for comparing scores across JDK migrations
+\end{highlights}
+
+\end{frontmatter}
+
+\section{Introduction}
+\label{sec:intro}
+
+Mutation testing measures test-suite quality by seeding small faults (mutants) into a program and checking whether the suite detects them \cite{demillo1978hints,hamlet1977testing,jia2011survey}. The mutation score, the fraction of mutants killed, is widely used as a quality signal, and at industrial scale it drives concrete developer actions \cite{petrovic2018google,petrovic2022scale}. Because scores are compared over time, their stability under platform change matters: a team that upgrades its JDK and sees the score move must decide whether the tests got worse or the measuring instrument drifted.
+
+JDK upgrades are routine. Java's six-month release cadence with long-term-support (LTS) versions every two years means production systems regularly move between LTS releases such as 21 and 25. Between these versions the platform changed in ways that could plausibly move mutation verdicts: javac code generation for synthetic constructs evolves, class-library behavior is revised (for example sequenced collections \cite{jep431}), virtual-thread synchronization semantics changed \cite{jep491}, and object layout shrank \cite{jep519}. Any of these could, in principle, change which mutants a fixed test suite kills, change how many mutants a mutation tool generates, or shift borderline mutants across the tool's timeout boundary. To our knowledge, no controlled measurement has quantified these effects with paired, mutant-level analysis across JDK versions.
+
+This paper reports such a measurement. We ask four research questions about an unchanged suite moved from JDK~21 to JDK~25:
+
+\begin{itemize}
+\item \textbf{RQ1 (score level).} How large is the per-class mutation-score difference $\Delta = \text{score}(\text{JDK~25}) - \text{score}(\text{JDK~21})$, and is it equivalent to zero within a preregistered bound?
+\item \textbf{RQ2 (mutant level).} How often does an individual mutant's KILLED/SURVIVED verdict flip between JDKs?
+\item \textbf{RQ3 (structure level).} Is any residual difference concentrated in particular mutator types?
+\item \textbf{RQ4 (generation level).} Does the mutation tool generate the same mutant set under both JDKs, so that per-mutant comparison is even well-defined?
+\end{itemize}
+
+The study was preregistered with three-way decision gates (Section~\ref{sec:design}): the data could have produced a negative-result paper (equivalence), a positive-signal paper (a real cross-JDK difference), or a shelved outcome (inconclusive). The gates resolved to the negative result. The contributions are therefore (i)~a measured equivalence bound for cross-JDK score comparability, (ii)~a flip anatomy showing that the only moving parts are timeout-boundary migrations attributable to run jitter rather than to the JDK, and (iii)~a seven-item migration checklist for practitioners who compare mutation scores across JDK upgrades.
+
+Two companion manuscripts by the same author address neighboring questions: screening and repair of LLM-generated tests, and the within-JDK variance of mutation scores across LLM generation batches. This paper studies neither test generation nor repair. Its object is only the comparability of an existing, human-written suite's verdicts across JDK versions, and its design, data, and claims are disjoint from those companions.
+
+The claim boundary is explicit. We study one bytecode target (1.8, the level both projects compile to), one mutation tool and mutator set (PIT~1.31.0, DEFAULTS), one JDK pair (21 and 25), and one test class per target class. Within that scope the evidence is strong; outside it, Section~\ref{sec:threats} states what remains untested.
+
+\section{Background and related work}
+\label{sec:background}
+
+\subsection{Mutation scores and their validity}
+
+Mutation analysis rests on the competent-programmer hypothesis and the coupling effect \cite{demillo1978hints,offutt1992coupling,morell1990theory}; weak mutation, sufficient-operator studies, and execution--infection--propagation models refined what a score measures \cite{howden1982weak,offutt1996sufficient,voas1992pie}. Surveys trace the field's growth and its cost-reduction techniques \cite{jia2011survey,papadakis2019advances,polo2010cost}. The score's meaning as a test-quality proxy has been scrutinized from several angles: mutants approximate real faults only partially \cite{andrews2005appropriate,just2014mutants}, coverage correlates weakly with effectiveness \cite{inozemtseva2014coverage,gopinath2014coverage}, and suite size and coverage confound comparisons \cite{namin2009influence,gligoric2013comparing}. Papadakis et al.\ catalog threats to the validity of mutation-based assessment, including tool and environment configuration \cite{papadakis2016threats}. Cross-JDK comparability is one such configuration axis: if the platform alone can move scores, longitudinal score tracking confounds test quality with platform drift. This paper bounds that axis.
+
+Equivalent mutants and mutant reduction shape score denominators \cite{offutt1994compiler,papadakis2015tce,kintis2018tce,polo2009secondorder,papadakis2010orders,kurtz2014subsumption,untch1993schemata}, and collateral experiments compare mutation alternatives under shared conditions \cite{kintis2010collateral}. Trivial compiler equivalence is directly relevant here: mutants that the compiler renders equivalent to the original cannot be killed, so compiler behavior enters the score \cite{papadakis2015tce,kintis2018tce}. A JDK migration changes the compiler, which makes a generation-level check (RQ4) necessary before any verdict comparison.
+
+\subsection{Tools and industrial practice}
+
+Java mutation tools differ in instrumentation strategy and operator sets \cite{ma2002interclass,schuler2009javalanche,madeyski2010judy,delahaye2013comparison}. PIT, the tool used here, mutates bytecode and selects covering tests from coverage data \cite{pitest}. Google's experience shows mutation testing operating at scale with developer-facing verdicts, and shows that verdict stability is a practical requirement: noisy mutants erode trust \cite{petrovic2018google,petrovic2022scale}. Test virtualization work likewise treats environment sensitivity of test outcomes as a first-class problem \cite{bell2014vmvm}. Our timeout-migration findings connect to that concern: verdicts near a timeout boundary are environment-sensitive even when kill behavior is not.
+
+\subsection{Instability across environments}
+
+Flaky tests, whose outcomes vary across runs of the same code, are extensively documented \cite{luo2014flaky,bell2018deflaker,lam2019idflakies,eck2019understanding}, and wrong assumptions about Java API specifications produce environment-dependent failures \cite{gyori2016nondex}. Regression test selection and suite reduction studies similarly depend on stable test outcomes across versions \cite{zhang2011reduction,shi2015reduction,legunsen2016rts}. Compiler-testing research shows that code generation differences between compiler versions are real and discoverable \cite{yang2011csmith,le2014emi,sun2016live,regehr2012creduce}, which motivates checking mutant generation identity across javac versions rather than assuming it. Dependency-evolution studies document how often version moves happen in practice \cite{raemaekers2014semver,cox2015freshness,kula2018update}; JDK moves are the platform-level instance of the same phenomenon.
+
+\subsection{Equivalence testing and negative results}
+
+Showing that two measurements are equivalent requires equivalence testing, not a non-significant difference test. The two-one-sided-tests (TOST) procedure and its confidence-interval form originate in bioequivalence assessment \cite{westlake1976symmetrical,schuirmann1987comparison,berger1996bioequivalence,wellek2010testing} and are now standard guidance for ``no meaningful effect'' claims \cite{lakens2017equivalence,lakens2018tutorial}. We pair TOST with interval estimates designed for proportions and paired data: Wilson score intervals \cite{wilson1927probable}, Newcombe intervals for proportion differences \cite{newcombe1998interval}, McNemar's test for paired binary outcomes \cite{mcnemar1947note}, and Wilcoxon's signed-rank test \cite{wilcoxon1945individual}, following statistical guidance for software-engineering experiments \cite{arcuri2014hitchhiker,kampenes2007effect,kitchenham2002preliminary,wohlin2012experimentation}. Negative results with adequate precision are informative but under-reported \cite{fanelli2012negative}; replication methodology distinguishes exact from non-exact replications and warns against over-reading single studies \cite{shull2002replicating,kitchenham2008role,juristo2011nonexact}. Our preregistered gates were designed so that a negative outcome would be publishable evidence rather than an absence of evidence: the equivalence bound, flip-rate ceiling, and sample-size floor were frozen before any PIT run.
+
+\section{Study design}
+\label{sec:design}
+
+\subsection{Overview}
+
+Figure~\ref{fig:framework} summarizes the design. Each of 17 target classes was compiled and mutation-tested under JDK~21 and JDK~25 with identical PIT parameters. Mutants from the two runs were paired by a normalized identity key, and the paired data fed score-level, mutant-level, structure-level, and generation-level comparisons, which a frozen three-way decision rule converted into a verdict. All numbers in this paper are computed by scripts from the frozen parse of PIT's XML output (\texttt{data/mutants.csv}, \texttt{data/summary.json}); an independent recompute script reproduced every headline figure from the raw rows (Section~\ref{sec:gates}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig01.pdf}
+\caption{Study framework. The same 17 classes, test classes, and PIT parameters run under both JDKs; mutants are paired by normalized identity before comparison. Layout follows the study's figure reference set; all counts come from \texttt{data/summary.json}.}
+\label{fig:framework}
+\end{figure}
+
+\subsection{Subjects}
+
+Subjects are 17 classes from two mature Apache Commons libraries: 8 from Commons Lang and 9 from Commons Collections (Table~\ref{tab:subjects}). Classes were selected for having a dedicated JUnit~5 test class and no environment-dependent behavior. Each class was tested by exactly one test class (\texttt{targetTests}), which isolates per-class verdicts from cross-class coverage and mirrors the per-module reporting granularity teams use in practice. A baseline gate required the test class to pass under the respective JDK before PIT ran; all 17 classes passed under both JDKs, so no class exited the comparison.
+
+\begin{table}[htbp]
+\centering
+\caption{Study subjects. LOC is source lines of the target class. Matched mutants and K/S pairs are from the normalized pairing of \texttt{data/mutants.csv}.}
+\label{tab:subjects}
+\begin{tabular}{llrrr}
+\toprule
+Class & Project & LOC & Matched mutants & K/S pairs \\
+\midrule
+ArrayUtils & commons-lang & 9,912 & 1,930 & 1,337 \\
+BooleanUtils & commons-lang & 1,257 & 214 & 212 \\
+CharSequenceUtils & commons-lang & 461 & 204 & 130 \\
+Fraction & commons-lang & 992 & 273 & 254 \\
+NumberUtils & commons-lang & 1,707 & 339 & 339 \\
+ObjectUtils & commons-lang & 1,348 & 139 & 138 \\
+StringUtils & commons-lang & 9,569 & 1,588 & 1,015 \\
+Validate & commons-lang & 1,345 & 120 & 120 \\
+CircularFifoQueue & commons-collections & 434 & 68 & 67 \\
+CollectionUtils & commons-collections & 1,975 & 264 & 255 \\
+LRUMap & commons-collections & 544 & 51 & 47 \\
+LinkedMap & commons-collections & 360 & 14 & 14 \\
+ListUtils & commons-collections & 720 & 61 & 57 \\
+MapUtils & commons-collections & 2,026 & 217 & 208 \\
+MultiKeyMap & commons-collections & 908 & 218 & 218 \\
+SetUtils & commons-collections & 643 & 39 & 28 \\
+TreeList & commons-collections & 1,158 & 42 & 42 \\
+\midrule
+Total & & & 5,781 & 4,481 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both projects compile with \texttt{maven.compiler.source/target=1.8}, so both JDKs emit Java~8 bytecode (class file version 52). The comparison therefore measures the composite effect that practitioners actually face when migrating a project that keeps its bytecode target: javac~21 versus javac~25 code generation at target~1.8, plus JDK~21 versus JDK~25 runtime and class-library behavior. We do not claim to separate compiler from runtime effects; the composite is the migration-relevant quantity, and Section~\ref{sec:threats} discusses the untested case of raising the bytecode target.
+
+\subsection{Procedure and frozen parameters}
+
+Table~\ref{tab:params} lists the frozen configuration. Runs executed in an isolated sandbox (4 cores, 6~GiB, no network), one PIT invocation per (class, JDK) pair, serialized through a lock so timing-sensitive verdicts were not contended by parallel work. PIT's raw \texttt{mutations.xml} was preserved per run and parsed by script; no console numbers were transcribed. One environment correction is recorded: Commons Collections' JDK-24+ profile requested JaCoCo~0.8.13, unavailable offline, so all Maven calls forced JaCoCo~0.8.16, the version the JDK~21 build already used. JaCoCo serves only as a coverage proxy for PIT's test selection and does not change test semantics; forcing one version on both sides removes a coverage-tool confound rather than introducing one.
+
+\begin{table}[htbp]
+\centering
+\caption{Frozen configuration, fixed in the study contract before any PIT run.}
+\label{tab:params}
+\begin{tabular}{ll}
+\toprule
+Item & Frozen value \\
+\midrule
+JDKs & Temurin 21.0.13.1+2 and 25.0.5.1+2 \\
+Bytecode target & 1.8 on both sides (class file v52) \\
+Mutation tool & PIT 1.31.0 (\texttt{pitest-maven}), JUnit~5 plugin 1.2.3 \\
+Mutators & DEFAULTS (12 mutator types observed) \\
+PIT parameters & threads=2, timeoutFactor=1.25, timeoutConstant=4000, \\
+ & \texttt{jvmArgs=-Xmx768m}, XML+HTML output \\
+Test scope & one JUnit~5 test class per target class \\
+Baseline gate & test class green under the run's JDK before PIT \\
+Primary score & KILLED/(KILLED+SURVIVED) per class per JDK \\
+Equivalence bound & $\pm1$ pp (TOST, $\alpha=0.05$) \\
+Rerun rule & classes with flips or migrations rerun once \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Mutant identity, pairing, and metrics}
+
+PIT reports each mutant with its class, method, method descriptor, line number, mutator, index, and description. Our identity key is that seven-tuple plus project and class. Two normalizations, defined after inspecting raw mismatches and recorded as measurement-definition corrections, make identity comparable across javac versions: (i)~synthetic lambda method numbering (\texttt{lambda\$name\$N}) is wildcarded, because javac~21 and javac~25 number the same lambda differently; (ii)~for lambda methods, boxed parameter types in the descriptor are mapped to their primitive counterparts, because the two compilers emit different descriptors for the same lambda. Duplicate keys, where distinct mutants legitimately share a seven-tuple, are paired as multisets within the key group rather than dropped. Section~\ref{sec:rq4} reports raw and normalized matching side by side, so the normalization's effect is measured, not assumed.
+
+The primary score per class and JDK is $\text{KILLED}/(\text{KILLED}+\text{SURVIVED})$, the kill rate among covered mutants; NO\_COVERAGE, TIMED\_OUT, and MEMORY\_ERROR mutants are counted and reported but excluded from the denominator, matching PIT's covered-score convention. The score difference is $\Delta = \text{score}(\text{JDK~25}) - \text{score}(\text{JDK~21})$ in percentage points (pp). A \emph{flip} is a matched mutant whose status is KILLED on one side and SURVIVED on the other. Status changes involving TIMED\_OUT or NO\_COVERAGE are \emph{migrations}, analyzed separately: they move the score only through the KILLED count, and conflating them with flips would mix kill behavior with timeout and coverage mechanics.
+
+\subsection{Statistics and preregistered decision gates}
+\label{sec:gates}
+
+RQ1 uses TOST on the 17 per-class $\Delta$ values with the frozen $\pm1$~pp bound: equivalence is declared when the 90\% confidence interval lies inside $[-1, +1]$~pp. The bound reflects the smallest score difference that would change an engineering judgment about suite quality; smaller differences do not alter gating decisions in practice. We also report the Wilcoxon signed-rank test as a difference-test contrast, per-class Newcombe intervals for the unpaired proportion difference, and a bound-sensitivity analysis. RQ2 uses the flip rate over K/S pairs with a Wilson 95\% interval and McNemar's exact test for directional asymmetry. RQ3 tests each mutator's flip rate against the overall rate with Fisher's exact test under Bonferroni correction ($\alpha \approx 0.00417$ for 12 mutators). RQ4 reports raw and normalized match rates.
+
+Figure~\ref{fig:logic} shows the frozen three-way decision. Gate~1 (negative-result paper) requires all of: (a)~TOST equivalence at $\pm1$~pp; (b)~flip rate below 0.5\% with Wilson 95\% upper bound below 1.0\%; (c)~no Bonferroni-significant mutator signal; (d)~at least 2,000 matched mutants. Gate~2 (positive-signal paper) triggers on any of: $|\text{mean }\Delta| > 1$~pp with 95\% CI excluding 0; flip rate at least 2\% reproduced on rerun; or a corrected-significant mutator signal reproduced on rerun. Gate~3 shelves the study for all remaining cases, including inconclusive equivalence. A validity precondition (at least 8 valid classes and 1,000 matched mutants) guards all three.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig02.pdf}
+\caption{Preregistered research logic: four research questions feed a frozen three-way decision. Gate~1 (equivalence) is the realized outcome. Thresholds are from the study contract; the verdict is computed from \texttt{data/summary.json}.}
+\label{fig:logic}
+\end{figure}
+
+The study ran in two phases under one contract. Phase~1 covered 12 classes and produced 1,656 matched mutants with zero flips and all-zero $\Delta$ values, satisfying gates (a)--(c) but not the sample-size floor (d). A contract amendment then added five large utility classes (StringUtils, ArrayUtils, ObjectUtils, CharSequenceUtils, CollectionUtils) under identical thresholds, parameters, and rules, bringing the total to 5,781 matched mutants. The final verdict uses the merged data; Phase-1 results are reported alongside in Section~\ref{sec:verdict} so the expansion's effect is visible and no threshold moved after seeing data. Finally, an independent recompute script re-derived matched totals, flip counts, migrations, TOST intervals, and Wilson bounds from \texttt{data/mutants.csv} alone and matched the analysis summary on all nine checks; the replication package contains both scripts.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{RQ1: score-level equivalence}
+
+Figure~\ref{fig:scores} shows per-class covered scores under both JDKs. Sixteen of 17 classes have $\Delta = 0$ exactly; the exception is ArrayUtils at $\Delta = -0.0118$~pp. Table~\ref{tab:perclass} gives the underlying scores with Newcombe 95\% intervals for each class's unpaired proportion difference. Those intervals are wide for small classes (up to $\pm28$~pp for LinkedMap's 14 K/S pairs), which is expected: they treat the two JDK scores as independent proportions and ignore the pairing. The paired design is far more informative, because the same mutants are measured on both sides; the equivalence claim rests on the paired $\Delta$ distribution and the flip bound, not on per-class unpaired intervals.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig03.pdf}
+\caption{Per-class mutation score (covered) under JDK~21 and JDK~25. Sixteen classes have $\Delta=0$; ArrayUtils differs by $-0.0118$~pp. Data: \texttt{data/summary.json} (\texttt{per\_class}).}
+\label{fig:scores}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Per-class covered scores, differences, Newcombe 95\% intervals for the unpaired proportion difference, and K/S flips. Data: \texttt{data/summary.json}; intervals computed by the figure script.}
+\label{tab:perclass}
+\begin{tabular}{lrrrrr}
+\toprule
+Class & JDK~21 (\%) & JDK~25 (\%) & $\Delta$ (pp) & Newcombe 95\% CI (pp) & Flips \\
+\midrule
+ArrayUtils & 84.25 & 84.24 & $-0.0118$ & $[-2.774, +2.750]$ & 0 \\
+BooleanUtils & 90.57 & 90.57 & $+0.0000$ & $[-5.701, +5.701]$ & 0 \\
+CharSequenceUtils & 70.77 & 70.77 & $+0.0000$ & $[-10.962, +10.962]$ & 0 \\
+Fraction & 87.80 & 87.80 & $+0.0000$ & $[-5.762, +5.762]$ & 0 \\
+NumberUtils & 84.96 & 84.96 & $+0.0000$ & $[-5.409, +5.409]$ & 0 \\
+ObjectUtils & 86.96 & 86.96 & $+0.0000$ & $[-8.090, +8.090]$ & 0 \\
+StringUtils & 80.30 & 80.30 & $+0.0000$ & $[-3.462, +3.462]$ & 0 \\
+Validate & 96.67 & 96.67 & $+0.0000$ & $[-5.327, +5.327]$ & 0 \\
+CircularFifoQueue & 89.55 & 89.55 & $+0.0000$ & $[-10.949, +10.949]$ & 0 \\
+CollectionUtils & 81.18 & 81.18 & $+0.0000$ & $[-6.798, +6.798]$ & 0 \\
+LRUMap & 80.85 & 80.85 & $+0.0000$ & $[-15.990, +15.990]$ & 0 \\
+LinkedMap & 85.71 & 85.71 & $+0.0000$ & $[-27.637, +27.637]$ & 0 \\
+ListUtils & 91.23 & 91.23 & $+0.0000$ & $[-11.321, +11.321]$ & 0 \\
+MapUtils & 91.35 & 91.35 & $+0.0000$ & $[-5.560, +5.560]$ & 0 \\
+MultiKeyMap & 94.50 & 94.50 & $+0.0000$ & $[-4.515, +4.515]$ & 0 \\
+SetUtils & 92.86 & 92.86 & $+0.0000$ & $[-16.339, +16.339]$ & 0 \\
+TreeList & 90.48 & 90.48 & $+0.0000$ & $[-13.800, +13.800]$ & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The TOST result is decisive. The mean $\Delta$ over 17 classes is $-0.0007$~pp (SD $0.0029$~pp), with 90\% CI $[-0.0019, +0.0005]$~pp and 95\% CI $[-0.0022, +0.0008]$~pp. The 90\% interval lies inside $[-1, +1]$~pp by a factor of roughly 500, so equivalence at the frozen bound holds; Section~\ref{sec:verdict} shows it holds for every bound down to $\pm0.0019$~pp. Figure~\ref{fig:forest} plots the per-class differences against the $\pm1$~pp band with a zoomed inset: at the scale of the equivalence bound, every class sits on the zero line. Pooling all covered mutants, the aggregate score is 84.8350\% under JDK~21 and 84.8316\% under JDK~25, a difference of $-0.0034$~pp. The Wilcoxon signed-rank contrast is degenerate (16 zero differences, one negative), which underlines that difference-testing machinery has nothing to detect here; the equivalence formulation is the informative one. Figure~\ref{fig:scale} checks whether $\Delta$ grows with class size: it does not. The largest classes (ArrayUtils, 1,930 mutants; StringUtils, 1,588) show $\Delta$ of $-0.0118$ and $0$~pp respectively, and the single nonzero $\Delta$ is fully accounted for by timeout migrations (Section~\ref{sec:migrations}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig04.pdf}
+\caption{Forest plot of per-class $\Delta$ with Newcombe 95\% intervals against the $\pm1$~pp equivalence band; the diamond is the mean $\Delta$ with its TOST 90\% CI. The inset zooms to $\pm0.06$~pp. Per-class intervals wider than the plot range are listed in Table~\ref{tab:perclass}. Data: \texttt{data/summary.json}.}
+\label{fig:forest}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig12.pdf}
+\caption{Score difference versus covered-mutant count per class (point size proportional to matched mutants). No scale trend is visible; the $\pm1$~pp equivalence bounds lie far outside this $\pm0.02$~pp zoom. Data: \texttt{data/summary.json}.}
+\label{fig:scale}
+\end{figure}
+
+\subsection{RQ2: mutant-level verdict stability}
+\label{sec:rq2}
+
+Figure~\ref{fig:status} aggregates mutant statuses. The two JDKs differ by exactly one KILLED mutant (3,804 versus 3,803) and one TIMED\_OUT mutant (60 versus 61); SURVIVED (680), NO\_COVERAGE (1,231), and MEMORY\_ERROR (6) counts are identical. The full transition matrix (Figure~\ref{fig:transitions}) shows where that difference sits: 5,776 of 5,781 mutants keep their status, and the five exceptions are timeout-boundary migrations, three KILLED$\to$TIMED\_OUT and two TIMED\_OUT$\to$KILLED, all in ArrayUtils. No mutant crosses between KILLED and SURVIVED.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig05.pdf}
+\caption{Aggregate mutant status composition per JDK ($n=5{,}781$ each). Only KILLED (3,804 vs.\ 3,803) and TIMED\_OUT (60 vs.\ 61) differ. Data: \texttt{data/summary.json}.}
+\label{fig:status}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\textwidth]{../figures/fig06.pdf}
+\caption{Status transition matrix from JDK~21 (rows) to JDK~25 (columns) over 5,781 paired mutants. The only off-diagonal cells are five timeout-boundary migrations (red outlines); KILLED$\leftrightarrow$SURVIVED flips are zero. Data: \texttt{data/mutants.csv} pairing.}
+\label{fig:transitions}
+\end{figure}
+
+The flip rate is therefore $0/4{,}481 = 0\%$, with Wilson 95\% CI $[0, 0.0857\%]$. Figure~\ref{fig:fliprates} breaks the bound down per class: every class has zero flips, and even the smallest classes bound their flip rates below about 24\% individually, while the pooled bound is 0.086\%. Directionally, Figure~\ref{fig:balance} shows zero flips in each direction, so McNemar's exact test gives $p = 1.0$: there is no directional asymmetry to explain. For practitioners, the operative number is the pooled upper bound: under this configuration, fewer than about 1 in 1,160 covered mutants would be expected to change kill verdict across the migration, and the observed count is zero.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig07.pdf}
+\caption{Per-class KILLED$\leftrightarrow$SURVIVED flip rates (all zero) with Wilson 95\% intervals; labels give flips over K/S pairs. The dashed line is the pooled upper bound, 0.0857\%. Data: \texttt{data/mutants.csv} pairing.}
+\label{fig:fliprates}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig08.pdf}
+\caption{Directional balance: zero flips in either direction (McNemar exact $p=1.0$), against five timeout-boundary migrations. Data: \texttt{data/mutants.csv} pairing.}
+\label{fig:balance}
+\end{figure}
+
+\subsection{RQ3: structure by mutator}
+
+No mutator concentrates the (absent) signal. Figure~\ref{fig:mutatorflips} shows per-mutator flip rates: all twelve mutators have zero flips, and every Fisher exact test against the overall rate returns $p = 1.0$, so nothing approaches the Bonferroni threshold $\alpha \approx 0.00417$. Table~\ref{tab:mutators} lists the counts. At the score level (Figure~\ref{fig:mutatordelta}), eleven mutators have $\Delta = 0$ exactly; PrimitiveReturnsMutator shows $-0.0047$~pp, which is precisely the single net KILLED$\to$TIMED\_OUT migration in ArrayUtils passing through that mutator's counts (KILLED 251$\to$250). There is no mutator-level structure to attribute to the JDK.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig09.pdf}
+\caption{Per-mutator flip rates (all zero) with Wilson 95\% intervals. All Fisher $p=1.0$; Bonferroni $\alpha=0.00417$; no significant mutator. Data: \texttt{data/summary.json} (\texttt{mutators}).}
+\label{fig:mutatorflips}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig10.pdf}
+\caption{Per-mutator score difference with Newcombe 95\% intervals. Only PrimitiveReturnsMutator deviates from zero ($-0.0047$~pp), by the one net timeout migration. Data: \texttt{data/mutants.csv} aggregation.}
+\label{fig:mutatordelta}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Per-mutator K/S pairs, flips, Fisher exact $p$ against the overall flip rate, and score difference. Data: \texttt{data/summary.json} and \texttt{data/mutants.csv}.}
+\label{tab:mutators}
+\begin{tabular}{lrrrr}
+\toprule
+Mutator & K/S pairs & Flips & Fisher $p$ & $\Delta$ (pp) \\
+\midrule
+RemoveConditionalMutator\_EQUAL\_ELSE & 1,252 & 0 & 1.0 & $+0.0000$ \\
+RemoveConditionalMutator\_ORDER\_ELSE & 561 & 0 & 1.0 & $+0.0000$ \\
+ConditionalsBoundaryMutator & 547 & 0 & 1.0 & $+0.0000$ \\
+MathMutator & 494 & 0 & 1.0 & $+0.0000$ \\
+NullReturnValsMutator & 360 & 0 & 1.0 & $+0.0000$ \\
+EmptyObjectReturnValsMutator & 347 & 0 & 1.0 & $+0.0000$ \\
+PrimitiveReturnsMutator & 251 & 0 & 1.0 & $-0.0047$ \\
+VoidMethodCallMutator & 214 & 0 & 1.0 & $+0.0000$ \\
+BooleanTrueReturnValsMutator & 208 & 0 & 1.0 & $+0.0000$ \\
+BooleanFalseReturnValsMutator & 137 & 0 & 1.0 & $+0.0000$ \\
+IncrementsMutator & 94 & 0 & 1.0 & $+0.0000$ \\
+InvertNegsMutator & 16 & 0 & 1.0 & $+0.0000$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ4: mutant generation identity}
+\label{sec:rq4}
+
+Before verdicts can be compared, the mutant sets must correspond. Figure~\ref{fig:generation} shows that with the normalized identity key, matching is 5,781/5,781 (100\%) overall and on every class: PIT generates the same mutants under both JDKs at target~1.8. With the raw seven-tuple key, matching drops to 5,752/5,781 (99.50\%): 29 mutants per side fail to match, concentrated in ArrayUtils (26), CollectionUtils (2), and Validate (1). All 58 unmatched rows sit in synthetic lambda methods. Two code-generation differences cause them: lambda numbering shifts between javac versions (for example \texttt{lambda\$toSupplier\$1} under JDK~21 versus \texttt{lambda\$toSupplier\$0} under JDK~25 for the same source lambda), and boxed parameter descriptors in eight ArrayUtils lambda implementations, where JDK~25 emits boxed types where JDK~21 emits primitives. The two normalizations of Section~\ref{sec:design} absorb exactly these differences. The 5,781 mutants occupy 5,281 distinct normalized keys; duplicate-key groups were paired as multisets, so no mutant was dropped for sharing a key. The practical lesson is that naive identity matching across JDK versions silently loses about 0.5\% of mutants, all in lambdas; Section~\ref{sec:checklist} carries this into the checklist.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig11.pdf}
+\caption{Generation agreement. Top: matched mutants per class under the normalized identity key (100\% everywhere). Bottom: mutants per side that fail raw seven-tuple matching, all in synthetic lambda methods. Data: \texttt{data/mutants.csv} pairing under both keys.}
+\label{fig:generation}
+\end{figure}
+
+\subsection{Migration anatomy and the rerun spot-check}
+\label{sec:migrations}
+
+The five migrations are the study's only moving parts, and they sit entirely in ArrayUtils, the largest class (Figure~\ref{fig:miganatomy}). Three mutants timed out under JDK~25 after being killed under JDK~21; two moved the other way. The net effect on the covered score is one fewer KILLED mutant, which is ArrayUtils' $-0.0118$~pp. No NO\_COVERAGE migrations occur: the uncovered set is identical across JDKs, so coverage mechanics are not involved.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig13.pdf}
+\caption{Non-flip migrations by class. Only ArrayUtils migrates (3 KILLED$\to$TIMED\_OUT, 2 TIMED\_OUT$\to$KILLED); NO\_COVERAGE and MEMORY\_ERROR counts are identical across JDKs. Data: \texttt{data/mutants.csv} pairing.}
+\label{fig:miganatomy}
+\end{figure}
+
+The preregistered rerun rule attributes these migrations. ArrayUtils was rerun under both JDKs, and Figure~\ref{fig:rerun} compares the four pairings. Within JDK~21, main and rerun agree on 1,930/1,930 mutants. Within JDK~25, main and rerun differ by one KILLED$\to$TIMED\_OUT migration: the same timeout-boundary movement occurs without any JDK change. The rerun round's cross-JDK comparison again shows zero flips, with four timeout migrations (3 KILLED$\to$TIMED\_OUT, 1 TIMED\_OUT$\to$KILLED) whose mutant set differs from the main run's five. A JDK-caused effect would reproduce the same mutants in the same direction; instead, migrations appear within a single JDK and reshuffle across rounds. The migrations are therefore PIT timeout jitter: mutants whose test execution time sits near PIT's timeout threshold (timeoutFactor~1.25 over baseline, plus a 4,000~ms constant) fall on either side across runs as JIT compilation and machine timing vary. They are measurement noise at the timeout boundary, not a JDK effect, and the covered-score definition already excludes TIMED\_OUT from the denominator, which is why five migrations move the aggregate score by only 0.0034~pp.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig14.pdf}
+\caption{Rerun spot-check on ArrayUtils ($n=1{,}930$). Flips are zero in every pairing; timeout migrations appear within JDK~25 alone (main vs.\ rerun) and reshuffle between rounds, identifying them as run jitter. Data: \texttt{data/mutants.csv} rerun rows.}
+\label{fig:rerun}
+\end{figure}
+
+\subsection{Gate verdict and bound sensitivity}
+\label{sec:verdict}
+
+Table~\ref{tab:phases} places Phase~1 beside the full data. Phase~1 alone (12 classes, 1,656 matched, all $\Delta=0$, zero flips) already pointed to equivalence but failed gate~(d)'s 2,000-mutant floor; the amendment's five classes supplied the remaining evidence without moving any threshold, and the merged data satisfy gate~1 on all four conditions: (a)~TOST 90\% CI $[-0.0019, +0.0005]$~pp inside $[-1, +1]$~pp; (b)~flip rate 0\% with Wilson upper bound 0.0857\%, below the 0.5\%/1.0\% ceilings; (c)~zero Bonferroni-significant mutators; (d)~5,781 matched mutants. Gate~2's three triggers are all absent ($|\text{mean }\Delta| = 0.0007$~pp, flip rate 0\%, no structural signal), and gate~3 does not apply.
+
+\begin{table}[htbp]
+\centering
+\caption{Phase-1 (12 classes) and full (17 classes) results under unchanged thresholds. Data: \texttt{data/summary\_phase1.json} and \texttt{data/summary.json}.}
+\label{tab:phases}
+\begin{tabular}{lrrrrl}
+\toprule
+Dataset & Matched & K/S pairs & Flips & TOST 90\% CI (pp) & Reading \\
+\midrule
+Phase-1 (12 classes) & 1,656 & 1,606 & 0 & $[0.0000, 0.0000]$ & equivalent; gate (d) not met \\
+Full (17 classes) & 5,781 & 4,481 & 0 & $[-0.0019, +0.0005]$ & equivalent; gate 1 met \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:sensitivity} stress-tests the bound choice. The equivalence verdict flips only when the bound half-width shrinks below 0.0019~pp, the larger absolute endpoint of the 90\% CI. The frozen $\pm1$~pp bound is thus about 500 times wider than the bound the data would need; the conclusion does not hinge on a generous bound. Equivalently, the study resolves cross-JDK score differences at the level of a few thousandths of a percentage point, far below any threshold at which teams gate on mutation scores.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig15.pdf}
+\caption{Bound sensitivity: the TOST equivalence verdict as a function of the bound half-width (log scale). Equivalence holds for every bound of at least 0.0019~pp; the frozen $\pm1$~pp bound is marked. Data: \texttt{data/summary.json} (\texttt{tost}).}
+\label{fig:sensitivity}
+\end{figure}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{What comparability licenses}
+
+The practical content of the negative result is a license: within the studied configuration, a team may compare mutation scores across the JDK~21$\to$25 migration directly, and attribute movements larger than about 1~pp to test or code changes rather than to the platform. The measured resolution is much finer than that license requires. The score difference is bounded by roughly 0.002~pp and the flip rate by 0.086\%, so even score movements of a tenth of a percentage point after an upgrade carry information about the suite, not the JDK. Conversely, the result also disciplines debugging: a post-upgrade score drop should send investigators to the test and code diff first, and to timeout-boundary mutants second, before suspecting platform semantics.
+
+The finding is negative in the informative sense. It was produced under gates that could have declared a positive signal (a mean difference beyond 1~pp, a reproduced flip rate of 2\%, or a reproduced mutator signal) and did not. Equivalence testing is what makes the negative claim quantitative: instead of ``no significant difference was found'', the study reports how large a difference the data rule out.
+
+\subsection{Why timeouts are the only moving part}
+
+Kill verdicts are determined by test assertions executing mutated bytecode; at a fixed bytecode target, neither javac's code generation nor the runtime's semantics changed any verdict in 4,481 trials. Timeout verdicts are different in kind: PIT declares TIMED\_OUT when a mutant's test run exceeds a multiple of the unmutated baseline time plus a constant. That threshold interacts with JIT warmup, inlining decisions, and machine timing, all of which vary run to run even on one JDK, as the rerun demonstrated. A JDK upgrade may shift average execution speed, which could in principle move the whole timeout-boundary population, but the observed migration counts (60 versus 61 TIMED\_OUT mutants) show no such shift at this scale. The covered-score definition further insulates the headline number: TIMED\_OUT mutants leave both numerator and denominator, so boundary jitter reaches the score only through the KILLED count. Scores computed over all generated mutants are more exposed: here the all-mutant score moves from $3804/5781 = 65.80\%$ to $3803/5781 = 65.78\%$ ($-0.017$~pp), five times the covered-score movement, purely from the single net migration. Reporting TIMED\_OUT and NO\_COVERAGE counts alongside any score is what makes such drift diagnosable.
+
+The generation-level finding deserves equal emphasis. A team that naively joins mutant reports across JDK versions on PIT's raw fields loses about 0.5\% of mutants, silently and exclusively in lambda-heavy code, which biases any per-mutant diff toward ``new'' and ``disappeared'' mutants that are really the same mutant under a renumbered synthetic name. Identity normalization is a prerequisite for cross-version mutant tracking, not an implementation detail.
+
+\subsection{A migration checklist for score comparison}
+\label{sec:checklist}
+
+Figure~\ref{fig:checklist} distills the study into seven checks for comparing mutation scores across a JDK migration. Items 1 and 2 fix the instrument and the equivalence criterion before looking at numbers. Item 3 orders the investigation when a difference exceeds the bound: test and code changes first, timeout-boundary mutants second. Item 4 moves the comparison from totals to per-mutant status, where flips and migrations carry different meanings, and prescribes rerunning any class that shows migrations. Item 5 covers identity matching across compiler versions. Item 6 requires reporting the excluded-status counts that make score drift interpretable. Item 7 singles out large classes, where boundary mutants concentrate; in this study the largest class (ArrayUtils, 1,930 mutants) held zero flips while hosting all five migrations. Each item is backed by the evidence column's measurement rather than by convention, and the strength grading reflects how directly the study's data support it.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{../figures/fig16.pdf}
+\caption{Seven-item checklist for comparing mutation scores across a JDK~21$\to$25 migration at target~1.8 bytecode with PIT DEFAULTS, with the supporting evidence from this study. Evidence values are from \texttt{data/summary.json} and \texttt{data/mutants.csv}.}
+\label{fig:checklist}
+\end{figure}
+
+\subsection{Relation to validity-threat catalogs}
+
+Papadakis et al.\ list tool and environment configuration among threats to mutation-based assessment \cite{papadakis2016threats}. This study converts one configuration axis, JDK version, from an unbounded threat into a bounded one for the studied setting: the bound is 0.002~pp on the score and 0.086\% on flip rate. The same template applies to other axes (mutation-tool upgrades, bytecode-target changes, test-runner changes): pair mutants by normalized identity, preregister an equivalence bound, and attribute residual movement with a rerun before claiming a platform effect. The timeout-jitter attribution is the reusable mechanism: any cross-environment mutant comparison that skips the within-environment rerun risks mistaking boundary noise for signal.
+
+\section{Threats to validity}
+\label{sec:threats}
+
+\textbf{Construct validity.} The primary score counts only covered mutants (KILLED/(KILLED+SURVIVED)), following PIT's covered-score convention. An all-mutant denominator tells a slightly different story ($-0.017$~pp here), which is why the checklist requires reporting excluded-status counts. Each class was tested by a single test class, so scores measure that test class's kill power, not the project's full suite; cross-class coverage interactions are excluded by design. This matches per-module reporting but means the bound applies to per-test-class measurement. Only PIT's DEFAULTS mutator set was studied; other mutator sets (for example PIT's STRONGER set) could interact with JDK changes differently.
+
+\textbf{Internal validity.} Timeout jitter is the main internal threat and is handled three ways: serialized runs in an isolated sandbox, separation of migrations from flips in every metric, and a preregistered rerun that attributed all five migrations to within-JDK jitter. The JaCoCo version was forced identical on both sides, removing a coverage-tool confound. The identity normalization was defined after inspecting raw mismatches; to keep this from becoming a degrees-of-freedom problem, raw and normalized match rates are both reported, the normalization rules are mechanical (numbering wildcard, descriptor unboxing), and the independent recompute script implements them from the contract text. The Phase-1 to full-data expansion changed only the class set under a written amendment with thresholds unchanged; both phases are reported.
+
+\textbf{External validity.} Two utility libraries from one ecosystem (Apache Commons) cannot stand for all Java code. The subjects are mature, well-tested libraries whose mutants are mostly decidable quickly; code with heavy concurrency, reflection, or native interaction may behave differently, and virtual-thread pinning changes \cite{jep491} matter only to code that uses virtual threads, which these libraries do not. The bytecode target was 1.8 on both sides; raising the target to 21 or 25 bytecode (records, sealed classes, newer invokedynamic forms) is a different migration that this study does not bound. Only one JDK pair (21$\to$25), one tool version (PIT~1.31.0), and one build tool were studied. The checklist's structure should transfer, but its numeric bounds (0.002~pp, 0.086\%) are measurements of this configuration, not constants of nature.
+
+\textbf{Conclusion validity.} The TOST uses 17 class-level differences; with SD $0.0029$~pp the interval is extremely narrow, but the near-degenerate distribution (16 zeros) means the interval's precision comes from the pairing, which is the design's intent. Per-class unpaired intervals are wide (Table~\ref{tab:perclass}), so the study does not claim per-class equivalence at tight bounds for small classes individually; the claim is pooled: zero flips in 4,481 pairs bound the flip rate at 0.086\%, and the class-level mean difference is bounded at 0.002~pp. The flip-rate bound assumes flips would be exchangeable across classes; the per-class breakdown (Figure~\ref{fig:fliprates}) shows no class hiding flips, but a class-specific flip mechanism affecting only unstudied code cannot be excluded.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Moving an unchanged test suite from JDK~21 to JDK~25, at target~1.8 bytecode with PIT~1.31.0 DEFAULTS, does not measurably change mutation verdicts. Across 17 classes and 5,781 paired mutants, the KILLED$\leftrightarrow$SURVIVED flip count is zero (95\% upper bound 0.086\%), the mean score difference is $-0.0007$~pp with equivalence holding down to a $\pm0.002$~pp bound, and the only movement is five timeout-boundary migrations in one class, reproduced as within-JDK run jitter. Mutant generation is identical after normalizing synthetic lambda identity, which raw matching misses for about 0.5\% of mutants. Teams can therefore compare mutation scores across this migration directly, treat differences beyond $\pm1$~pp as suite or code signals, and use the seven-item checklist to keep timeout noise and identity artifacts from masquerading as platform effects. Extending the bound to raised bytecode targets, other mutator sets, and concurrency-heavy code is the natural next measurement.
+
+\section*{CRediT authorship contribution statement}
+
+Jiaxi Zhao: Conceptualization, Methodology, Software, Formal analysis, Investigation, Data curation, Writing -- original draft, Writing -- review \& editing.
+
+\section*{Declaration of competing interests}
+
+The author declares that there are no competing interests.
+
+\section*{Funding}
+
+This research did not receive any specific grant from funding agencies in the public, commercial, or not-for-profit sectors.
+
+\section*{Data availability}
+
+The replication package, containing the frozen mutant-level data, analysis and recompute scripts, figure scripts, and the study contract, is available at \url{https://github.com/ToniAdreal/cross-jdk-mutation-equivalence-replication}. All figures in this paper are rendered by script from \texttt{data/mutants.csv} and \texttt{data/summary.json} in that package; figure captions name their source files.
+
+\section*{Declaration of generative AI and AI-assisted technologies in the manuscript preparation process}
+
+AI-assisted tools were used for language editing and figure design. All numbers come from frozen experimental records. All data figures were rendered by scripts from the frozen experimental records (\texttt{data/mutants.csv}, \texttt{data/summary.json}, \texttt{data/summary\_phase1.json}); figure layout references contributed no data. The author reviewed and edited the content and takes full responsibility for the publication.
+
+\bibliographystyle{elsarticle-num}
+\bibliography{references}
+
+\end{document}
